@@ -189,7 +189,11 @@ the app (`src-tauri/tests/browser_e2e_harness.rs`) and a local file host.
 It checks the capture decisions — a clicked download is captured, a
 form-POST download and a non-listed file type stay in the browser, a saved
 image stays in the browser — and the rescue chain that hands a download
-the app cannot fetch back to the browser.
+the app cannot fetch back to the browser. It then allows the extension in
+private windows (which also turns on Developer mode in the throwaway
+profile, as a reload of an unpacked extension needs) and checks that a
+private-window download is captured with the private session's cookies,
+and that its hand-back lands in the private profile, never the regular one.
 
 It is isolated the same way the dev channel is: its own pipe, its own
 native-host registration (`com.unduhin.host.e2e`, removed on exit), a

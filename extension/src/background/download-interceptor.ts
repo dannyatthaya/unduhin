@@ -32,6 +32,12 @@
 // The decision is split in two: `shouldIntercept` in `intercept-rules.ts`
 // is pure and exhaustively tested; this module wires it to the chrome
 // APIs and the bridge.
+//
+// Private (incognito) windows are captured like any other once the user
+// allows the extension in them — that browser switch is the opt-in. Such a
+// capture stays inside the private session: its cookies come from the
+// private store, and a download handed back to the browser opens in a
+// private window, never in the regular profile (see `private-captures.ts`).
 
 import { log } from "../shared/log.js";
 import type { DownloadJob, Outbound, RequestHeader } from "../shared/types.js";
@@ -45,6 +51,7 @@ import {
   shouldIntercept,
   type ShouldInterceptDecision,
 } from "./intercept-rules.js";
+import { noteRowSession, pickPrivateWindow, wasPrivateCapture } from "./private-captures.js";
 import { recordRuleHit } from "./rule-metrics.js";
 import type { SettingsReader } from "../shared/settings.js";
 
@@ -88,18 +95,36 @@ const NOTIFICATION_ICON =
 const handlingIds = new Set<number>();
 
 /**
- * URLs we deliberately re-issued to the browser (after an `ask-first`
- * decline, or when a hand-off failed post-cancel). The resulting
- * `onDeterminingFilename` for that URL is passed through once (not held,
- * not re-intercepted) — without this guard an `ask-first` decline would
- * loop forever (cancel → re-download → prompt → decline → …).
+ * URLs we deliberately re-issued to the browser (a hand-off that failed
+ * after the cancel, or a download the app handed back), each with the time
+ * its pass lapses. The resulting `onDeterminingFilename` for that URL is
+ * passed through once (not held, not re-intercepted) — without this guard
+ * the re-issue would be captured again and loop.
+ *
+ * A pass lapses after {@link LET_THROUGH_TTL_MS}: a re-issue that never
+ * becomes a download (a private-window tab whose server now answers with a
+ * page) must not let a later, unrelated download of the URL slip past
+ * uncaptured.
  */
-const letThrough = new Set<string>();
+const letThrough = new Map<string, number>();
+const LET_THROUGH_TTL_MS = 60_000;
+
+function allowThrough(url: string): void {
+  letThrough.set(url, Date.now() + LET_THROUGH_TTL_MS);
+}
+
+/** Use up `url`'s pass. True when it had one that has not lapsed. */
+function takeLetThrough(url: string): boolean {
+  const until = letThrough.get(url);
+  if (until === undefined) return false;
+  letThrough.delete(url);
+  return until >= Date.now();
+}
 
 export function installDownloadInterceptor(deps: InterceptorDeps): void {
   // The listener decides SYNCHRONOUSLY whether to hold the dialog
   // (`return true`) — every input it needs (`shouldIntercept`,
-  // `bridge.isHealthy`, the `letThrough` set) is synchronous. The slow
+  // `bridge.isHealthy`, the `letThrough` map) is synchronous. The slow
   // work (cancel, cookie/header lookup, bridge round-trip, ask-first
   // prompt) runs afterwards in `handleCapture`, while the dialog stays
   // held. Returning `true` is the documented contract for "I will call
@@ -117,22 +142,12 @@ export function installDownloadInterceptor(deps: InterceptorDeps): void {
     // history rows restored on startup — but guard anyway.
     if (item.state !== "in_progress") return;
 
-    // Never capture from a private window. The app keeps a download history
-    // and would store the private session's cookies with the row — the
-    // opposite of what incognito promises. The browser handles it.
-    // (Explicit actions — the context menu, the popup — still work, with
-    // that tab's own cookies.)
-    if (item.incognito) {
-      log.debug("passthrough: incognito download");
-      return;
-    }
-
     const url = pickUrl(item);
 
-    // A download we re-issued ourselves (post-decline / post-failure
-    // fallback): let the browser keep it exactly once — including its
+    // A download we re-issued ourselves (post-failure fallback or an app
+    // hand-back): let the browser keep it exactly once — including its
     // own "Save As" dialog if the user has that enabled. Do NOT hold.
-    if (letThrough.delete(url)) {
+    if (takeLetThrough(url)) {
       log.debug("passthrough: re-issued browser download", url);
       return;
     }
@@ -258,18 +273,57 @@ async function cancelBrowserDownload(id: number, hideShelf: boolean): Promise<vo
   }
 }
 
-/** Re-issue a browser download we previously cancelled (ask-first decline,
- * or a hand-off that failed after we already cancelled). Marked in
- * `letThrough` so the resulting `onDeterminingFilename` isn't re-intercepted. */
-async function redownloadInBrowser(url: string): Promise<void> {
+/** Re-issue a browser download we previously cancelled (a hand-off that
+ * failed after we already cancelled, or one the app handed back). Marked in
+ * `letThrough` so the resulting `onDeterminingFilename` isn't re-intercepted.
+ *
+ * A private download goes back to a private window instead: this service
+ * worker's `chrome.downloads.download` always starts in the regular profile. */
+async function redownloadInBrowser(url: string, incognito: boolean): Promise<void> {
   if (url.length === 0) return;
-  letThrough.add(url);
+  if (incognito) {
+    await reopenInPrivateWindow(url);
+    return;
+  }
+  allowThrough(url);
   try {
     await chrome.downloads.download({ url });
   } catch (err) {
     letThrough.delete(url);
     void chrome.runtime.lastError;
     log.warn("re-download fallback failed", err);
+  }
+}
+
+/**
+ * Start `url` again inside the private session by opening it in a
+ * background tab of a private window. The server answered it as a download
+ * before, so the navigation becomes a download in that profile, with that
+ * session's cookies. With no private window open there is no private
+ * session left to download into, and the regular profile must not stand
+ * in for it — so the user is told instead.
+ */
+async function reopenInPrivateWindow(url: string): Promise<void> {
+  let windowId: number | null = null;
+  try {
+    windowId = pickPrivateWindow(await chrome.windows.getAll({ windowTypes: ["normal"] }));
+  } catch (err) {
+    log.warn("windows.getAll failed", err);
+  }
+  if (windowId === null) {
+    log.warn("no private window is open; not handing a private download to the regular profile");
+    notifyRejected(
+      "Private download not handed back",
+      "Unduhin couldn't fetch this file, and no private window is open to download it in.",
+    );
+    return;
+  }
+  allowThrough(url);
+  try {
+    await chrome.tabs.create({ windowId, url, active: false });
+  } catch (err) {
+    letThrough.delete(url);
+    log.warn("re-download in a private window failed", err);
   }
 }
 
@@ -324,13 +378,19 @@ async function handleCapture(
       ? ({ type: "askHandoff", id: newAskId(), job } as const)
       : ({ type: "download", job } as const);
 
+  // Noted BEFORE the send: the app can ask about the row (a credential
+  // refresh, a hand-back) as soon as it has it, before its ack is read here.
+  // Not awaited — the memory queues every lookup behind this write.
+  const urls = [job.finalUrl, job.originalUrl];
+  void noteRowSession({ incognito: item.incognito, id: null, urls });
+
   let reply: Outbound;
   try {
     reply = await deps.bridge.send(message);
   } catch (err) {
     log.warn("bridge.send failed after cancel; re-downloading", err);
     await notifyNotRunningOnce();
-    await redownloadInBrowser(url);
+    await redownloadInBrowser(url, item.incognito);
     return;
   }
   // The app answered but refused the job (bad URL, unwritable folder, DB
@@ -342,7 +402,11 @@ async function handleCapture(
       "Download handed back to the browser",
       `Unduhin couldn't take this download: ${reply.message}`,
     );
-    await redownloadInBrowser(url);
+    await redownloadInBrowser(url, item.incognito);
+    return;
+  }
+  if (reply.type === "ack") {
+    void noteRowSession({ incognito: item.incognito, id: reply.id, urls });
   }
 }
 
@@ -379,6 +443,14 @@ async function handleRefreshCapture(
     // point. Honour the user's setting anyway — someone who turned cookie
     // forwarding off did so deliberately.
     forwardCookies: settings.forwardCookies,
+  });
+
+  // The row now holds this window's session cookies, private or not; keep
+  // its later credential refreshes and hand-backs in that session.
+  void noteRowSession({
+    incognito: item.incognito,
+    id: armed.downloadId,
+    urls: [job.finalUrl, job.originalUrl],
   });
 
   // Unlike `handleCapture`, never re-download in the browser here. The user
@@ -418,7 +490,9 @@ async function buildJob(input: BuildJobInput): Promise<DownloadJob> {
   let cookieHeader = "";
   if (input.forwardCookies) {
     try {
-      cookieHeader = await buildCookieHeader(input.url);
+      // The item names no tab, only its session: a private-window download
+      // reads the private store.
+      cookieHeader = await buildCookieHeader(input.url, { incognito: input.item.incognito });
     } catch (err) {
       log.warn("buildCookieHeader failed", err);
     }
@@ -562,7 +636,7 @@ export async function downloadInBrowserInstead(downloadId: number, url: string):
     "Download handed back to the browser",
     "Unduhin couldn't fetch this file, so the browser is downloading it instead.",
   );
-  await redownloadInBrowser(target);
+  await redownloadInBrowser(target, await wasPrivateCapture(downloadId, target));
 }
 
 export { shouldIntercept } from "./intercept-rules.js";

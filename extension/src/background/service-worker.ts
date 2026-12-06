@@ -50,6 +50,7 @@ import type { ProbeViaApp } from "./hls-master.js";
 import { assembleStreams, sameStreams } from "./stream-view.js";
 import { installContextMenu } from "./context-menu.js";
 import { mergeStatus, readRecentJobs, recordAck } from "./recent-jobs.js";
+import { noteRowSession, wasPrivateCapture } from "./private-captures.js";
 import { pruneTo, RULE_METRICS_KEY, snapshotForWire } from "./rule-metrics.js";
 
 /** Placeholder for a manifest nothing has resolved yet. Renders as a
@@ -85,6 +86,9 @@ const refreshArms = createRefreshArmTable();
  * A signed URL whose token expired is NOT fixable here — the app will fail
  * again and fall back to the "Refresh link" button.
  *
+ * A row captured from a private window is answered from the private
+ * session's cookies, or with none once every private window is closed.
+ *
  * Failures are swallowed to a log: the app times its own attempt out, and a
  * thrown error in an unsolicited handler would take down the port.
  */
@@ -95,7 +99,8 @@ async function handleRefreshCredentials(
 ): Promise<void> {
   let cookieHeader = "";
   try {
-    cookieHeader = await buildCookieHeader(url);
+    const incognito = await wasPrivateCapture(downloadId, url);
+    cookieHeader = await buildCookieHeader(url, { incognito });
   } catch (err) {
     log.warn("refreshCredentials: buildCookieHeader failed", err);
   }
@@ -575,11 +580,18 @@ async function handleDownloadMedia(
     if (title) enriched = { ...enriched, suggestedFilename: title };
   }
 
+  // Its cookies came from the tab's own store; note the row's session so a
+  // later credential refresh reads the same store (see private-captures.ts).
+  const incognito = await isPrivateTab(tabId);
+  const urls = [enriched.manifestUrl];
+  void noteRowSession({ incognito, id: null, urls });
+
   try {
     const reply = await bridge.send({ type: "downloadMedia", stream: enriched });
     if (reply.type === "error") {
       return { ok: false, error: reply.message };
     }
+    if (reply.type === "ack") void noteRowSession({ incognito, id: reply.id, urls });
     return { ok: true };
   } catch (err) {
     return {
@@ -646,6 +658,16 @@ function sanitizeName(raw: string): string {
     .trim()
     .slice(0, 120);
   return cleaned.length > 0 ? cleaned : raw.trim().slice(0, 120);
+}
+
+/** Whether `tabId` is in a private window. A tab that is gone reads as
+ *  regular. */
+async function isPrivateTab(tabId: number): Promise<boolean> {
+  try {
+    return (await chrome.tabs.get(tabId)).incognito;
+  } catch {
+    return false;
+  }
 }
 
 function sameOrigin(a: string, b: string): boolean {

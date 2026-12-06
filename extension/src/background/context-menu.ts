@@ -15,6 +15,7 @@ import type { DownloadJob, RequestHeader } from "../shared/types.js";
 import { buildCookieHeader } from "./cookie-forwarder.js";
 import type { HeaderCache } from "./header-capture.js";
 import type { NativeBridge } from "./native-bridge.js";
+import { noteRowSession } from "./private-captures.js";
 import type { SettingsReader } from "../shared/settings.js";
 
 export const MENU_LINK = "unduhin-link";
@@ -158,9 +159,11 @@ async function handleClick(
 
   // Respect `forwardCookies`. When the user wants Unduhin to behave
   // as if it were a fresh browser session, drop cookies on the floor.
+  // Cookies come from the clicked tab's own session, private or not.
+  const incognito = tab?.incognito === true;
   const forwardCookies = deps.settings.current().forwardCookies;
   const cookieHeader = forwardCookies
-    ? await buildCookieHeader(url, tab?.id).catch(() => "")
+    ? await buildCookieHeader(url, { tabId: tab?.id, incognito }).catch(() => "")
     : "";
   const cached = deps.headerCache.getHeadersFor(url) ?? [];
   const requestHeaders: RequestHeader[] = cached
@@ -184,8 +187,13 @@ async function handleClick(
     pageUrl: referrer,
   };
 
+  // Noted before the send, for the same reason as in the interceptor: the
+  // app may ask about the row before its ack is read here.
+  void noteRowSession({ incognito, id: null, urls: [url] });
+
   try {
-    await deps.bridge.send({ type: "download", job });
+    const reply = await deps.bridge.send({ type: "download", job });
+    if (reply.type === "ack") void noteRowSession({ incognito, id: reply.id, urls: [url] });
   } catch (err) {
     log.warn("context-menu bridge send failed", err);
   }

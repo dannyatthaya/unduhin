@@ -186,6 +186,8 @@ const appTook = (suffix) =>
 // --- the file host ------------------------------------------------------------
 
 const requests = []; // "METHOD /path"
+/** Every request's `Cookie` header, in order: `{ path, method, cookie }`. */
+const cookieLog = [];
 const body = Buffer.alloc(BIG, 0x5a);
 
 function file(name, type) {
@@ -200,15 +202,51 @@ function file(name, type) {
 
 const countOf = (line) => requests.filter((r) => r === line).length;
 
+/** The `Cookie` headers `path` was requested with, in order. */
+const cookiesFor = (path) => cookieLog.filter((e) => e.path === path);
+
+/** Does a `Cookie` header carry a cookie called `name`? */
+const hasCookie = (header, name) =>
+  header.split(";").some((part) => part.trim().split("=")[0] === name);
+
+/** A page that sets one session cookie, so a run can tell which browser
+ *  session (regular or private) any later request came from. */
+function sessionPage(name) {
+  return new Response(`<!doctype html><title>${name}</title><p>${name}</p>`, {
+    headers: { "Content-Type": "text/html", "Set-Cookie": `${name}=1; Path=/` },
+  });
+}
+
+// The /handback/ routes play a host that only serves a real browser. The
+// only thing telling the browser's requests from the app's is their order:
+//   1. browser GET            → 200 (the copy the extension cancels)
+//   2. app GET                → 403
+//   3. app probe HEAD         → 403   (credential refresh re-probe)
+//   4. app probe ranged GET   → 403
+//   5. browser GET            → 200 (the hand-back)
+const handbackStates = new Map();
+
+function handback(req, path, name) {
+  const state = handbackStates.get(path) ?? 0;
+  if (state === 0 && req.method === "GET") {
+    handbackStates.set(path, 1);
+    return file(name, "application/zip");
+  }
+  if (state >= 1 && state < 3) {
+    if (req.method === "HEAD") handbackStates.set(path, 2);
+    else if (state === 2) handbackStates.set(path, 3);
+    return new Response("forbidden", { status: 403 });
+  }
+  if (state === 3 && req.method === "GET") {
+    // Exactly one hand-back. A second fetch would mean the browser's
+    // copy was captured again, and must not complete in the app.
+    handbackStates.set(path, 4);
+    return file(name, "application/zip");
+  }
+  return new Response("gone", { status: 404 });
+}
+
 function startFileHost() {
-  // /handback/file.zip plays a host that only serves a real browser. The
-  // only thing telling the browser's requests from the app's is their order:
-  //   1. browser GET            → 200 (the copy the extension cancels)
-  //   2. app GET                → 403
-  //   3. app probe HEAD         → 403   (credential refresh re-probe)
-  //   4. app probe ranged GET   → 403
-  //   5. browser GET            → 200 (the hand-back)
-  let handbackState = 0;
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -216,35 +254,27 @@ function startFileHost() {
       const url = new URL(req.url);
       const line = `${req.method} ${url.pathname}`;
       requests.push(line);
+      cookieLog.push({ path: url.pathname, method: req.method, cookie: req.headers.get("cookie") ?? "" });
       switch (url.pathname) {
         case "/":
           return new Response("<!doctype html><title>e2e</title><p>e2e</p>", {
             headers: { "Content-Type": "text/html" },
           });
-        case "/handback/file.zip": {
-          const state = handbackState;
-          if (state === 0 && req.method === "GET") {
-            handbackState = 1;
-            return file("handback.zip", "application/zip");
-          }
-          if (state >= 1 && state < 3) {
-            if (req.method === "HEAD") handbackState = 2;
-            else if (state === 2) handbackState = 3;
-            return new Response("forbidden", { status: 403 });
-          }
-          if (state === 3 && req.method === "GET") {
-            // Exactly one hand-back. A second fetch would mean the browser's
-            // copy was captured again, and must not complete in the app.
-            handbackState = 4;
-            return file("handback.zip", "application/zip");
-          }
-          return new Response("gone", { status: 404 });
-        }
+        case "/handback/file.zip":
+          return handback(req, url.pathname, "handback.zip");
+        case "/private-handback/file.zip":
+          return handback(req, url.pathname, "private-handback.zip");
+        case "/session/regular":
+          return sessionPage("reg");
+        case "/session/private":
+          return sessionPage("priv");
         case "/capture/file.zip":
+        case "/private/file.zip":
         case "/img/attached.jpg": {
           // Serve the browser once so the extension sees a download, then
           // 404 the app so nothing is written outside the temp directory.
           if (countOf(line) === 1 && req.method === "GET") {
+            if (url.pathname === "/private/file.zip") return file("private.zip", "application/zip");
             return url.pathname.endsWith(".zip")
               ? file("capture.zip", "application/zip")
               : file("attached.jpg", "image/jpeg");
@@ -388,11 +418,18 @@ async function workerSession(cdp) {
     );
   });
   const session = await cdp.attach(target.targetId);
+  // A worker that is still starting is listed before its extension APIs
+  // are bound; evaluating then fails with "chrome is not defined".
+  await waitFor("the worker's extension APIs", () =>
+    cdp.evaluate(session, `typeof chrome?.storage?.local?.set === "function"`).catch(() => false),
+  );
   // Record the worker's log, and turn on its debug level, so a failing run
   // shows which rule decided each download.
   await cdp.send("Runtime.enable", {}, session);
   await cdp.evaluate(session, `chrome.storage.local.set({ verboseLogging: true })`);
-  return { session, origin: new URL(target.url).origin };
+  // `chrome-extension:` is not a special scheme, so `URL.origin` is "null";
+  // the host is the extension id.
+  return { session, origin: new URL(target.url).origin, extensionId: new URL(target.url).host };
 }
 
 /** How many copies of the staged e2e native host are running. */
@@ -412,6 +449,70 @@ function e2eHostProcesses() {
 }
 
 const landed = (name) => fs.existsSync(path.join(downloads, name));
+
+/**
+ * Turn on "Allow in Private" / "Allow in Incognito" for the extension, the
+ * way the user does: through the browser's own extensions page, whose
+ * `chrome.developerPrivate` API is what that toggle calls. The browser
+ * reloads the extension, so the caller needs a fresh worker session.
+ */
+async function allowInPrivate(cdp, extensionId) {
+  const { targetId } = await cdp.send("Target.createTarget", { url: "chrome://extensions/" });
+  try {
+    const page = await cdp.attach(targetId);
+    await waitFor("the extensions page", () =>
+      cdp
+        .evaluate(page, `typeof chrome?.developerPrivate?.updateExtensionConfiguration === "function"`)
+        .catch(() => false),
+    );
+    const id = JSON.stringify(extensionId);
+    // The toggle reloads the extension, and the browser disables an unpacked
+    // extension that reloads while Developer mode is off. A developer loading
+    // it unpacked has that switch on; so does this profile.
+    await cdp.evaluate(page, `chrome.developerPrivate.updateProfileConfiguration({ inDeveloperMode: true })`);
+    await cdp.evaluate(
+      page,
+      `chrome.developerPrivate.updateExtensionConfiguration({ extensionId: ${id}, incognitoAccess: true })`,
+    );
+    const info = await waitFor("the extension to come back enabled", async () => {
+      const i = await cdp.evaluate(
+        page,
+        `chrome.developerPrivate.getExtensionInfo(${id})
+           .then((i) => ({ state: i.state, allowed: i.incognitoAccess.isActive }))`,
+      );
+      return i.state === "ENABLED" ? i : null;
+    });
+    if (info.allowed !== true) throw new Error("the browser did not allow the extension in private windows");
+  } finally {
+    await cdp.send("Target.closeTarget", { targetId }).catch(() => {});
+  }
+}
+
+/** Names of the cookies the private session holds for `url`, read from the
+ *  store that lists a private tab. */
+function privateCookieNames(url) {
+  return `Promise.all([chrome.cookies.getAllCookieStores(), chrome.tabs.query({})]).then(([stores, tabs]) => {
+    const priv = new Set(tabs.filter((t) => t.incognito).map((t) => t.id));
+    const store = stores.find((s) => s.tabIds.some((id) => priv.has(id)));
+    if (!store) return "";
+    return chrome.cookies.getAll({ url: ${JSON.stringify(url)}, storeId: store.id })
+      .then((cs) => cs.map((c) => c.name).join(","));
+  })`;
+}
+
+/** Throw unless every request for `path` came from the private session:
+ *  it carries the private cookie and never the regular one. */
+function expectPrivateCookies(path, minRequests) {
+  const seen = cookiesFor(path);
+  if (seen.length < minRequests) {
+    throw new Error(`expected at least ${minRequests} requests for ${path}, saw ${seen.length}`);
+  }
+  for (const { method, cookie } of seen) {
+    if (!hasCookie(cookie, "priv") || hasCookie(cookie, "reg")) {
+      throw new Error(`${method} ${path} was sent cookies "${cookie}", expected the private session's`);
+    }
+  }
+}
 
 // --- scenarios ------------------------------------------------------------------
 
@@ -524,6 +625,97 @@ async function main() {
     await sleep(1500);
     if (landed("attached.jpg")) throw new Error("the browser also kept its copy");
   });
+
+  await privateWindowScenarios(cdp, worker, base);
+}
+
+/**
+ * Downloads from a private window, once the user allows the extension there.
+ * Each one must be captured, and stay inside the private session: the app
+ * gets the private session's cookies (never the regular ones), and a
+ * hand-back lands in the private profile, not the regular one.
+ *
+ * The regular session holds a `reg` cookie and the private one a `priv`
+ * cookie for the file host, so every request's `Cookie` header says which
+ * session it came from.
+ */
+async function privateWindowScenarios(cdp, firstWorker, base) {
+  await allowInPrivate(cdp, firstWorker.extensionId);
+  // The toggle reloads the extension, and a reloaded worker only starts
+  // when an event needs it: the popup page messages it awake. Then give it
+  // the same moment to reach the host that the first boot got.
+  await sleep(2000);
+  const { targetId: popup } = await cdp.send("Target.createTarget", {
+    url: `chrome-extension://${firstWorker.extensionId}/popup/popup.html`,
+  });
+  const worker = await waitFor("the reloaded worker to be allowed in private windows", async () => {
+    const w = await workerSession(cdp);
+    const allowed = await cdp
+      .evaluate(w.session, `chrome.extension.isAllowedIncognitoAccess()`)
+      .catch(() => false);
+    return allowed ? w : null;
+  });
+  await cdp.send("Target.closeTarget", { targetId: popup }).catch(() => {});
+  await sleep(4000);
+
+  await openPage(cdp, `${base}/session/regular`);
+  const windowId = await cdp.evaluate(
+    worker.session,
+    `chrome.windows.create({ incognito: true, url: ${JSON.stringify(`${base}/session/private`)} })
+       .then((w) => w.id)`,
+  );
+  await waitFor("the private session's cookie", async () =>
+    (await cdp.evaluate(worker.session, privateCookieNames(base))).split(",").includes("priv"),
+  );
+  const openInPrivate = (url) =>
+    cdp.evaluate(
+      worker.session,
+      `chrome.tabs.create({ windowId: ${windowId}, url: ${JSON.stringify(url)} }).then(() => true)`,
+    );
+
+  await check("a private-window download is captured with the private session's cookies", async () => {
+    await openInPrivate(`${base}/private/file.zip`);
+    await waitFor("the app to take /private/file.zip", () => appTook("/private/file.zip"));
+    await sleep(1500);
+    if (landed("private.zip")) throw new Error("the browser also kept its copy");
+    // The browser's own request, then at least one from the app.
+    expectPrivateCookies("/private/file.zip", 2);
+  });
+
+  await check("a private download the app cannot fetch goes back to a private window", async () => {
+    await openInPrivate(`${base}/private-handback/file.zip`);
+    await waitFor("the app to take /private-handback/file.zip", () =>
+      appTook("/private-handback/file.zip"),
+    );
+    await waitFor("the hand-back to land in the browser", () => landed("private-handback.zip"));
+    await sleep(2500);
+    const gets = countOf("GET /private-handback/file.zip");
+    const heads = countOf("HEAD /private-handback/file.zip");
+    if (gets !== 4 || heads !== 1) {
+      throw new Error(`unexpected request pattern: ${gets} GET, ${heads} HEAD`);
+    }
+    // Covers the capture, the app's credential refresh, and the hand-back.
+    expectPrivateCookies("/private-handback/file.zip", 5);
+    const kept = await cdp.evaluate(
+      worker.session,
+      `chrome.downloads.search({ state: "complete" }).then((items) =>
+         items.filter((i) => /private-handback/.test(i.filename)).map((i) => i.incognito))`,
+    );
+    if (kept.length !== 1 || kept[0] !== true) {
+      throw new Error(`the hand-back did not land in the private profile: ${JSON.stringify(kept)}`);
+    }
+    const again = appEvents().filter(
+      (e) => e.event === "added" && e.url?.endsWith("/private-handback/file.zip"),
+    ).length;
+    if (again !== 1) throw new Error(`the hand-back was captured again (${again} rows)`);
+    const tabs = await cdp.evaluate(
+      worker.session,
+      `chrome.tabs.query({ windowId: ${windowId} }).then((ts) => ts.map((t) => t.url || t.pendingUrl))`,
+    );
+    log("private window tabs after the hand-back:", JSON.stringify(tabs));
+  });
+
+  await cdp.evaluate(worker.session, `chrome.windows.remove(${windowId}).then(() => true)`).catch(() => {});
 }
 
 let failed = false;
