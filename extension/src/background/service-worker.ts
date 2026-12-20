@@ -49,6 +49,8 @@ import {
 import type { ProbeViaApp } from "./hls-master.js";
 import { assembleStreams, sameStreams } from "./stream-view.js";
 import { installContextMenu } from "./context-menu.js";
+import { openShare } from "./open-share.js";
+import { listShare, type ShareDeps } from "./share-resolver.js";
 import { mergeStatus, readRecentJobs, recordAck } from "./recent-jobs.js";
 import { noteRowSession, wasPrivateCapture } from "./private-captures.js";
 import { pruneTo, RULE_METRICS_KEY, snapshotForWire } from "./rule-metrics.js";
@@ -127,6 +129,49 @@ async function handleRefreshCredentials(
   }
 }
 
+/** Longest wait for one TeraBox request. */
+const SHARE_FETCH_TIMEOUT_MS = 20_000;
+
+/** The cookie that marks a logged-in TeraBox session. */
+const SHARE_LOGIN_COOKIE = "ndus";
+
+const shareDeps: ShareDeps = {
+  fetch: (url) =>
+    fetch(url, {
+      credentials: "include",
+      signal: AbortSignal.timeout(SHARE_FETCH_TIMEOUT_MS),
+    }),
+  hasLogin: async (domain) =>
+    (await chrome.cookies.getAll({ domain, name: SHARE_LOGIN_COOKIE })).length > 0,
+};
+
+/** Answer an `Outbound::ListShare`: the files of a TeraBox share, and the
+ *  cookies that open them. */
+async function handleListShare(
+  token: string,
+  url: string,
+  fileId: string | null,
+): Promise<void> {
+  await settings.ready;
+  const listing = settings.current().forwardCookies
+    ? await listShare(url, fileId, shareDeps)
+    : ({ ok: false, error: "cookiesOff" } as const);
+  const cookieHeader = listing.ok ? await buildCookieHeader(listing.entries[0]!.url) : "";
+  const msg: Inbound = {
+    type: "shareListed",
+    token,
+    entries: listing.ok ? listing.entries : [],
+    cookieHeader: cookieHeader.length > 0 ? cookieHeader : null,
+    userAgent: navigator.userAgent || null,
+    error: listing.ok ? null : listing.error,
+  };
+  try {
+    await bridge.send(msg);
+  } catch (err) {
+    log.warn("listShare: reply failed", err);
+  }
+}
+
 // `ask-first` no longer round-trips a capture/passthrough decision through
 // the service worker. The interceptor sends the job to the app as an
 // `askHandoff`; the app shows its full config dialog and starts the download
@@ -173,6 +218,12 @@ const rawBridge = createNativeBridge(
     if (msg.type === "downloadInBrowser") {
       void downloadInBrowserInstead(msg.downloadId, msg.url).catch((err) =>
         log.warn("downloadInBrowser failed", err),
+      );
+      return;
+    }
+    if (msg.type === "listShare") {
+      void handleListShare(msg.token, msg.url, msg.fileId).catch((err) =>
+        log.warn("listShare failed", err),
       );
       return;
     }
@@ -364,6 +415,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     void handleDownloadMedia(req.tabId, req.manifestUrl, req.masterUrl).then(
       sendResponse,
     );
+    return true;
+  }
+  if ("kind" in msg && msg.kind === "popup-open-share") {
+    void openShare(bridge, (msg as { url: string }).url).then(sendResponse);
     return true;
   }
   if ("kind" in msg && msg.kind === "popup-refresh-status") {

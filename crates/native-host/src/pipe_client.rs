@@ -28,6 +28,11 @@ const RETRY_DELAYS_MS: &[u64] = &[100, 200, 400, 800, 1600, 2000];
 #[cfg(not(windows))]
 const RETRY_DELAYS_MS: &[u64] = &[200, 400, 800, 1600, 3000, 3000, 3000];
 
+/// Open a connection only if the app is already running.
+pub async fn connect_if_running() -> Option<ClientStream> {
+    transport::connect(&transport::endpoint()).await.ok()
+}
+
 /// Open a connection to the running Unduhin app, launching it detached if
 /// it is not running yet. Returns the raw stream so the caller can split it
 /// into independent read/write halves — required by the bidirectional pump

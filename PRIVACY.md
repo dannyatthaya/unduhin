@@ -86,8 +86,8 @@ is added later, this document will be updated alongside it.
 The optional Unduhin browser extension (Chrome / Edge / Brave)
 intercepts in-progress browser downloads and hands them to
 Unduhin via a Native Messaging host. It runs entirely on your machine
-and **does not make any network calls of its own** — every fetch goes
-through the main Unduhin app.
+and only contacts sites you are already downloading from: never a server
+of ours, and never a third party.
 
 - Reads request headers from outgoing browser requests (via
   `chrome.webRequest`) so the engine can replay the same request the
@@ -105,6 +105,11 @@ through the main Unduhin app.
   never leaves the machine. The socket is created private to your user
   account, and the app checks the connecting process's user id before
   accepting a connection.
+- Lists TeraBox shares. When you ask the app for the files behind a
+  TeraBox share link, or a link from one expires, the extension requests
+  the share page and its file list from TeraBox with your browser's
+  TeraBox login. It then passes the file links and the TeraBox cookies to
+  the local app, which sends them only to TeraBox.
 - Stores a 5-entry ring buffer of recent jobs in
   `chrome.storage.session` so the popup can show "Recent downloads".
   This is in-memory only and clears when the browser is closed.
@@ -113,8 +118,7 @@ through the main Unduhin app.
   syncs to your browser profile per Chrome's normal settings sync; it
   does not pass through any Unduhin server.
 
-The extension has **no analytics, telemetry, or external network
-calls.** Cookies and captured headers are exposed only to the local
+The extension has **no analytics or telemetry.** Cookies and captured headers are exposed only to the local
 Unduhin app, which uses them to perform the download you requested.
 
 Once a job is queued by the extension, its captured headers are stored

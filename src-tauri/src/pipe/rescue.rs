@@ -159,6 +159,10 @@ pub async fn on_core_event(core: &Core, event: &CoreEvent) {
 /// A download just failed with [`ErrorKind::ExpiredAuth`]. Run the next
 /// remedy that has not been used on it yet.
 async fn on_expired(core: &Core, id: DownloadId) {
+    // A share's links are signed and short-lived: only a new one helps.
+    if super::share::refresh(core, id).await {
+        return;
+    }
     if retry_from_original(core, id).await {
         return;
     }

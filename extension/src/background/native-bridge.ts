@@ -76,6 +76,8 @@ export const UNSOLICITED_TYPES: ReadonlySet<Outbound["type"]> = new Set<Outbound
   // The app giving a download it could not fetch back to the browser.
   // Fire-and-forget, like `armRefresh`.
   "downloadInBrowser",
+  // Answered by a separate `shareListed` send, like `refreshCredentials`.
+  "listShare",
 ]);
 
 /** How long a request may wait for its reply before the port is torn down.

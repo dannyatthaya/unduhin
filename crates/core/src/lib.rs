@@ -34,6 +34,7 @@ mod queue;
 pub mod schedule;
 mod secret;
 pub mod settings;
+pub mod share;
 pub mod speed;
 pub mod tooling;
 pub mod torrent_handoff;

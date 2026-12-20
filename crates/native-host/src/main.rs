@@ -152,6 +152,23 @@ struct Link {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
+impl Link {
+    fn open(
+        stream: unduhin_core::wire::transport::ClientStream,
+        stdout_tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> Self {
+        let (read_half, writer) = tokio::io::split(stream);
+        let owed = std::sync::Arc::new(tokio::sync::Mutex::new(Owed::new()));
+        let pump = tokio::spawn(pump_pipe_to_stdout(
+            read_half,
+            stdout_tx.clone(),
+            owed.clone(),
+        ));
+        Self { writer, owed, pump }
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 async fn run_bridge() -> anyhow::Result<()> {
     use tokio::sync::mpsc;
 
@@ -190,8 +207,7 @@ async fn pump_stdin_to_pipe<R>(
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    // Created lazily on the first non-Ping frame, so Ping stays fast-pathed
-    // without a live connection.
+    // Created lazily. A Ping is answered without one.
     let mut link: Option<Link> = None;
 
     let result = loop {
@@ -212,9 +228,9 @@ where
         // extension routes `pong` outside its reply queue, so answering it
         // ahead of replies still owed by the app is fine.
         let parsed = serde_json::from_slice::<Inbound>(&frame);
-        if matches!(parsed, Ok(Inbound::Ping)) {
+        let is_ping = matches!(parsed, Ok(Inbound::Ping));
+        if is_ping {
             send_outbound(&stdout_tx, &Outbound::Pong).await;
-            continue;
         }
 
         // A connection whose owed replies were already answered locally is
@@ -225,6 +241,18 @@ where
                     old.pump.abort();
                 }
             }
+        }
+
+        // The app can only ask the extension for something over a live
+        // connection, so the regular ping also finds an app that (re)started
+        // since. It never launches one.
+        if is_ping {
+            if link.is_none() {
+                link = pipe_client::connect_if_running()
+                    .await
+                    .map(|stream| Link::open(stream, &stdout_tx));
+            }
+            continue;
         }
 
         if let Err(e) = parsed {
@@ -258,16 +286,7 @@ where
                 }
             };
             match pipe_client::connect_or_launch(exe).await {
-                Ok(stream) => {
-                    let (read_half, writer) = tokio::io::split(stream);
-                    let owed = std::sync::Arc::new(tokio::sync::Mutex::new(Owed::new()));
-                    let pump = tokio::spawn(pump_pipe_to_stdout(
-                        read_half,
-                        stdout_tx.clone(),
-                        owed.clone(),
-                    ));
-                    link = Some(Link { writer, owed, pump });
-                }
+                Ok(stream) => link = Some(Link::open(stream, &stdout_tx)),
                 Err(e) => {
                     send_outbound(
                         &stdout_tx,

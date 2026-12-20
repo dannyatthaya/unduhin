@@ -78,3 +78,48 @@ async fn ping_pong_over_stdio() {
         .expect("wait failed");
     assert!(status.success(), "host exited with {status:?}");
 }
+
+/// The app can only push to the extension over a live connection, so a ping
+/// must find an app that started after the host did.
+#[tokio::test]
+async fn ping_connects_to_an_app_that_started_later() {
+    let pipe = format!(r"\\.\pipe\unduhin-process-late-{}", std::process::id());
+    let mut child = Command::new(HOST_EXE)
+        .env("UNDUHIN_PIPE_NAME", &pipe)
+        .env("UNDUHIN_LOG", "warn")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn native host");
+    let mut stdin = child.stdin.take().expect("stdin pipe");
+    let mut stdout = child.stdout.take().expect("stdout pipe");
+    let wait = Duration::from_secs(5);
+
+    // No app yet: still a pong.
+    write_frame_to_child(&mut stdin, br#"{"type":"ping"}"#)
+        .await
+        .unwrap();
+    let pong = timeout(wait, read_frame_from_child(&mut stdout)).await;
+    assert_eq!(pong.unwrap().unwrap(), br#"{"type":"pong"}"#);
+
+    let mut app = tokio::net::windows::named_pipe::ServerOptions::new()
+        .create(&pipe)
+        .expect("create pipe");
+    write_frame_to_child(&mut stdin, br#"{"type":"ping"}"#)
+        .await
+        .unwrap();
+    timeout(wait, app.connect())
+        .await
+        .expect("host connected")
+        .unwrap();
+
+    // What the app pushes now reaches the extension.
+    let push = br#"{"type":"listShare","token":"t","url":"u","fileId":null}"#;
+    write_frame_to_child(&mut app, push).await.unwrap();
+    let pong = timeout(wait, read_frame_from_child(&mut stdout)).await;
+    assert_eq!(pong.unwrap().unwrap(), br#"{"type":"pong"}"#);
+    let pushed = timeout(wait, read_frame_from_child(&mut stdout)).await;
+    assert_eq!(pushed.unwrap().unwrap(), push);
+}

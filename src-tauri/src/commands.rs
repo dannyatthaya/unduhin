@@ -368,6 +368,78 @@ pub async fn add_download(
     Ok(id)
 }
 
+/// One file of a listed share. Same shape as [`TorrentMetadataFile`], so the
+/// dialog's file picker serves both.
+#[derive(Debug, Serialize)]
+pub struct ShareFile {
+    pub index: usize,
+    pub path: String,
+    pub length: u64,
+}
+
+/// What [`list_share`] found. A failure is an answer the dialog explains, not
+/// an error to print.
+#[derive(Debug, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum ShareListResult {
+    Listed {
+        listing_id: String,
+        files: Vec<ShareFile>,
+    },
+    Failed {
+        reason: crate::pipe::share::ShareFailure,
+    },
+}
+
+/// Take the waiting "open New download" request, if there is one.
+#[tauri::command]
+pub fn take_add_request() -> Option<crate::tray::AddRequest> {
+    crate::tray::take_add_request()
+}
+
+/// List the files of a TeraBox share through the browser extension.
+#[tauri::command]
+pub async fn list_share(url: String) -> CommandResult<ShareListResult> {
+    Ok(match crate::pipe::share::list(&url).await {
+        Ok((listing_id, listing)) => ShareListResult::Listed {
+            listing_id,
+            files: listing
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| ShareFile {
+                    index,
+                    path: entry.path.clone(),
+                    length: entry.size.unwrap_or(0),
+                })
+                .collect(),
+        },
+        Err(reason) => ShareListResult::Failed { reason },
+    })
+}
+
+/// Add the picked files of a listing from [`list_share`].
+#[tauri::command]
+pub async fn add_share_downloads(
+    core: State<'_, Core>,
+    listing_id: String,
+    indices: Vec<usize>,
+    output_dir: Option<String>,
+    category_id: Option<i64>,
+    segments: Option<u32>,
+) -> CommandResult<crate::pipe::share::Added> {
+    let options = crate::pipe::share::AddOptions {
+        output_dir: output_dir.filter(|s| !s.is_empty()).map(PathBuf::from),
+        category: category_id.map(CategorySelector::Id),
+        segments,
+    };
+    crate::pipe::share::add(&core, &listing_id, &indices, &options)
+        .await
+        .ok_or_else(|| CommandError {
+            message: "this file list is no longer available, fetch it again".into(),
+        })
+}
+
 /// Start a download the extension captured in `ask-first` mode, applying the
 /// choices the user made in the in-app config dialog.
 ///

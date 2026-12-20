@@ -43,6 +43,9 @@ Mac. Treat the macOS build as a preview and please report what breaks.
   overrides.
 - **Browser extension** — Chrome / Edge / Brave intercept in-progress
   downloads and hand them to Unduhin with cookies and headers intact.
+- **TeraBox shares** — press one button in the extension on a share page,
+  or paste its link, and pick files. No TeraBox app. Needs the browser extension and a TeraBox login in that
+  browser; a free account is enough.
 - **Local-first** — no accounts, no licence checks, no telemetry by
   default, no ads. State lives in one SQLite file that survives
   reinstalls. See [PRIVACY.md](./PRIVACY.md).

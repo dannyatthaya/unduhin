@@ -12,6 +12,7 @@
 //      key so newly-completed downloads animate in even while the popup
 //      is open.
 //   4. Click handlers:
+//      - "TeraBox share" → send `popup-open-share`; only shown on one.
 //      - Per-stream "Download" → send `popup-download-media` to the SW.
 //      - "Refresh" → send `popup-refresh-status`; the SW asks the host
 //        and patches `chrome.storage.session.recentJobs`, which our
@@ -26,15 +27,17 @@ import type {
   BridgeStatusMessage,
   MediaStreamsMessage,
   MediaVariant,
+  PopupActionResponse,
   PopupDownloadMediaRequest,
-  PopupDownloadMediaResponse,
   PopupMediaStream,
+  PopupOpenShareRequest,
   PopupRecentJob,
   PopupRefreshStatusRequest,
   PopupSnapshotRequest,
   PopupSnapshotResponse,
 } from "../shared/types.js";
 import { RECENT_JOBS_KEY } from "../background/recent-jobs.js";
+import { shareIdOf } from "../background/share-resolver.js";
 import {
   codecName,
   formatBitrate,
@@ -52,6 +55,8 @@ const STATUS_LABEL: Record<BridgeStatus, string> = {
 const els = {
   status: document.querySelector<HTMLElement>(".bridge-status")!,
   statusLabel: document.querySelector<HTMLSpanElement>("#status-label")!,
+  shareCard: document.querySelector<HTMLElement>("#share-card")!,
+  shareButton: document.querySelector<HTMLButtonElement>("#share-button")!,
   mediaList: document.querySelector<HTMLUListElement>("#media-list")!,
   mediaEmpty: document.querySelector<HTMLParagraphElement>("#media-empty")!,
   recentList: document.querySelector<HTMLUListElement>("#recent-list")!,
@@ -77,7 +82,9 @@ async function boot(): Promise<void> {
   els.refreshButton.addEventListener("click", () => {
     void refreshStatus();
   });
-  currentTabId = await activeTabId();
+  const tab = await activeTab();
+  currentTabId = tab?.id != null && tab.id >= 0 ? tab.id : null;
+  offerShare(tab?.url);
   // Subscribe *before* the snapshot round-trip: the SW starts resolving
   // qualities as soon as it has served the snapshot, and a `media-streams`
   // broadcast that lands while we're still awaiting would otherwise be
@@ -327,13 +334,20 @@ function formatRelative(at: number): string {
   return `${hours}h ago`;
 }
 
-async function activeTabId(): Promise<number | null> {
+async function activeTab(): Promise<chrome.tabs.Tab | undefined> {
   return new Promise((resolve) => {
-    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-      const id = tabs[0]?.id;
-      resolve(typeof id === "number" && id >= 0 ? id : null);
-    });
+    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => resolve(tabs[0]));
   });
+}
+
+/** Show the one-press download when the tab is on a TeraBox share. */
+function offerShare(url: string | undefined): void {
+  if (!url || shareIdOf(url) === null) return;
+  els.shareButton.addEventListener("click", () => {
+    const req: PopupOpenShareRequest = { kind: "popup-open-share", url };
+    void sendAction(req, els.shareButton);
+  });
+  els.shareCard.hidden = false;
 }
 
 async function requestSnapshot(
@@ -367,17 +381,23 @@ async function requestDownloadMedia(
     showToast("No active tab", "error");
     return;
   }
-  button.disabled = true;
   const req: PopupDownloadMediaRequest = {
     kind: "popup-download-media",
     tabId: currentTabId,
     manifestUrl: opts.manifestUrl,
     ...(opts.masterUrl ? { masterUrl: opts.masterUrl } : {}),
   };
+  await sendAction(req, button);
+}
+
+/** Send a button's request and say how it went. */
+async function sendAction(
+  req: PopupDownloadMediaRequest | PopupOpenShareRequest,
+  button: HTMLButtonElement,
+): Promise<void> {
+  button.disabled = true;
   try {
-    const reply = (await chrome.runtime.sendMessage(
-      req,
-    )) as PopupDownloadMediaResponse;
+    const reply = (await chrome.runtime.sendMessage(req)) as PopupActionResponse;
     if (reply?.ok) {
       showToast("Sent to Unduhin");
     } else {

@@ -1,6 +1,6 @@
 // Right-click context menu.
 //
-// Three deterministic menu items, rebuilt by way of `removeAll` so the
+// Four deterministic menu items, rebuilt by way of `removeAll` so the
 // IDs are clean even if the user installed a previous version with
 // different titles.
 //
@@ -17,12 +17,15 @@ import type { HeaderCache } from "./header-capture.js";
 import type { NativeBridge } from "./native-bridge.js";
 import { noteRowSession } from "./private-captures.js";
 import type { SettingsReader } from "../shared/settings.js";
+import { openShare } from "./open-share.js";
+import { SHARE_DOMAINS, shareIdOf } from "./share-resolver.js";
 
 export const MENU_LINK = "unduhin-link";
 export const MENU_IMAGE = "unduhin-image";
 export const MENU_MEDIA = "unduhin-media";
+export const MENU_SHARE = "unduhin-share";
 
-const MENU_IDS = [MENU_LINK, MENU_IMAGE, MENU_MEDIA];
+const MENU_IDS = [MENU_LINK, MENU_IMAGE, MENU_MEDIA, MENU_SHARE];
 
 export interface ContextMenuDeps {
   readonly headerCache: HeaderCache;
@@ -74,6 +77,13 @@ async function buildMenus(): Promise<void> {
     id: MENU_MEDIA,
     title: "Download with Unduhin",
     contexts: ["video", "audio"],
+  });
+  // The app lists the files itself; this only opens its dialog.
+  await createMenu({
+    id: MENU_SHARE,
+    title: "Download this TeraBox share with Unduhin",
+    contexts: ["page"],
+    documentUrlPatterns: SHARE_DOMAINS.map((d) => `https://*.${d}/*`),
   });
 }
 
@@ -155,6 +165,18 @@ async function handleClick(
     return;
   }
 
+  // A share link opens a page, not a file: let the user pick files in the app.
+  const wantsFile = info.menuItemId === MENU_IMAGE || info.menuItemId === MENU_MEDIA;
+  if (!wantsFile && shareIdOf(url) !== null) {
+    const { ok, error } = await openShare(deps.bridge, url);
+    if (!ok) log.warn("context-menu: openShare failed", error);
+    return;
+  }
+  if (info.menuItemId === MENU_SHARE) {
+    log.info("context-menu: this TeraBox page is not a share", url);
+    return;
+  }
+
   const referrer = info.pageUrl && info.pageUrl.length > 0 ? info.pageUrl : null;
 
   // Respect `forwardCookies`. When the user wants Unduhin to behave
@@ -207,6 +229,8 @@ function pickUrlFromInfo(info: chrome.contextMenus.OnClickData): string | null {
       return nonEmpty(info.srcUrl);
     case MENU_MEDIA:
       return nonEmpty(info.srcUrl) ?? nonEmpty(info.linkUrl);
+    case MENU_SHARE:
+      return nonEmpty(info.pageUrl);
     default:
       return null;
   }

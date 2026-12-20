@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { onKeyStroke, useEventListener, useMediaQuery } from "@vueuse/core";
 
-import { onOpenAddUrl } from "@/types/tauri-bindings";
+import { api, onOpenAddUrl } from "@/types/tauri-bindings";
 
 import AppSidebar from "@/components/AppSidebar.vue";
 import AddUrlDialog from "@/components/AddUrlDialog.vue";
@@ -66,6 +66,8 @@ const selectedCategoryId = ref<number | null>(null);
 const activeTab = ref<StatusTab>("all");
 const showAddUrl = ref(false);
 const pastedUrl = ref("");
+/** The link was sent by the browser extension rather than pasted. */
+const isLinkFromBrowser = ref(false);
 
 const isNarrow = useMediaQuery(NARROW_QUERY);
 const detailOpen = computed(
@@ -339,8 +341,9 @@ function isOverlayOpenNow(): boolean {
   );
 }
 
-function openAddUrl(url = "") {
+function openAddUrl(url = "", fromBrowser = false) {
   pastedUrl.value = url;
+  isLinkFromBrowser.value = fromBrowser;
   showAddUrl.value = true;
 }
 
@@ -404,10 +407,25 @@ useEventListener(window, "paste", (e: ClipboardEvent) => {
 // Tray "Add URL…" menu item: surface the same dialog the keyboard
 // shortcut + sidebar button open. The Rust side already calls
 // `window.show()` + `set_focus()` before emitting, so the user lands
-// on this view with the dialog open.
+// on this view with the dialog open. A share sent from the browser
+// arrives the same way, with its link.
+async function showAddRequest() {
+  const request = await api.takeAddRequest();
+  if (!request) return;
+  const { url } = request;
+  // The dialog takes its link when it opens, so an open one starts over.
+  if (url && showAddUrl.value) {
+    showAddUrl.value = false;
+    await nextTick();
+  }
+  openAddUrl(url ?? "", url != null);
+}
+
 let unlistenOpenAddUrl: (() => void) | null = null;
 onMounted(async () => {
-  unlistenOpenAddUrl = await onOpenAddUrl(() => openAddUrl());
+  unlistenOpenAddUrl = await onOpenAddUrl(() => void showAddRequest());
+  // One may have arrived before this view was here to listen.
+  await showAddRequest();
 });
 onBeforeUnmount(() => {
   unlistenOpenAddUrl?.();
@@ -521,6 +539,7 @@ onBeforeUnmount(() => {
     <AddUrlDialog
       :open="showAddUrl"
       :initial-url="pastedUrl"
+      :from-browser="isLinkFromBrowser"
       @close="showAddUrl = false"
     />
     <RenameDialog

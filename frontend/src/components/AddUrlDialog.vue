@@ -5,12 +5,13 @@
 //
 // A magnet link or a `.torrent` path switches to the two-step torrent
 // flow: the first confirm fetches the file list, the second adds the
-// download with the files that were picked.
+// download with the files that were picked. A TeraBox share link works the
+// same way, with the file list coming from the browser extension.
 
-import { computed, ref, toRef, useId, watch } from "vue";
+import { computed, nextTick, ref, toRef, useId, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
-import { revealItemInDir } from "@tauri-apps/plugin-opener";
+import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import {
   AlertTriangle,
   Clock,
@@ -37,6 +38,7 @@ import { useDownloadsStore } from "@/stores/downloads";
 import { useToolingStatus } from "@/composables/useToolingStatus";
 import { useGeneralSettings } from "@/composables/useGeneralSettings";
 import { useLinkProbe } from "@/composables/useLinkProbe";
+import { useShareFiles } from "@/composables/useShareFiles";
 import { useStartPlan } from "@/composables/useStartPlan";
 import { useToast } from "@/composables/useToast";
 import {
@@ -66,6 +68,8 @@ const props = defineProps<{
   open: boolean;
   /** Pre-fills the link field when the dialog opens (a link pasted on the page). */
   initialUrl?: string;
+  /** The browser extension sent the link: a share lists its files at once. */
+  fromBrowser?: boolean;
 }>();
 const emit = defineEmits<{ close: []; submitted: [id: number] }>();
 
@@ -107,6 +111,18 @@ const probingTorrent = ref(false);
 
 const isTorrentInput = computed(() => probe.kind.value === "torrent");
 
+// ── TeraBox share path ───────────────────────────────────────────────────
+const share = useShareFiles(url);
+const {
+  files: shareFiles,
+  selected: shareSelected,
+  loading: loadingShare,
+  failure: shareFailure,
+} = share;
+const isShareInput = computed(() => probe.kind.value === "share");
+/** The link stands for a list of files, so there is no one name to change. */
+const isMultiFile = computed(() => isTorrentInput.value || isShareInput.value);
+
 function resetTorrentState() {
   torrentMeta.value = null;
   torrentSelected.value = new Set();
@@ -115,7 +131,7 @@ function resetTorrentState() {
 
 watch(
   () => props.open,
-  (open) => {
+  async (open) => {
     if (!open) return;
     url.value = props.initialUrl ?? "";
     categoryChoice.value = AUTO_CATEGORY;
@@ -129,12 +145,18 @@ watch(
     renameStem.value = "";
     plan.reset();
     resetTorrentState();
+    share.reset();
+    if (!props.fromBrowser || !isShareInput.value) return;
+    // After the watcher on `url`, which resets the share.
+    await nextTick();
+    await share.fetchFiles();
   },
 );
 
 // Editing the link invalidates a fetched torrent file list.
 watch(url, () => {
   resetTorrentState();
+  share.reset();
   errorMessage.value = null;
 });
 
@@ -344,6 +366,48 @@ async function confirmTorrent() {
   });
 }
 
+// ── Share flow ──────────────────────────────────────────────────────────
+
+/** Add every picked file, then give each the chosen start time. */
+async function confirmShare() {
+  if (shareSelected.value.size === 0) {
+    errorMessage.value = t("addUrl.torrentNoFiles");
+    return;
+  }
+  submitting.value = true;
+  try {
+    const { ids, failed } = await share.add({
+      outputDir: outputPath.value.trim() || null,
+      categoryId: isAutoCategory.value ? null : Number(categoryChoice.value),
+      segments: segments.value,
+    });
+    if (failed.length > 0) {
+      toast.push(t("addUrl.shareSomeFailed", { n: failed.length }), "error");
+    }
+    if (ids.length === 0) return;
+    try {
+      for (const id of ids) await plan.apply(id);
+    } catch {
+      toast.push(t("addUrl.scheduleNotSaved"), "error");
+    }
+    emit("submitted", ids[0]);
+    emit("close");
+  } catch (e: unknown) {
+    errorMessage.value = messageOf(e, t("errors.addDownload", { error: "" }));
+  } finally {
+    submitting.value = false;
+  }
+}
+
+/** Log in on the share page itself; TeraBox returns there afterwards. */
+async function openSharePage() {
+  try {
+    await openUrl(url.value.trim());
+  } catch {
+    errorMessage.value = t("addUrl.shareOpenFailed");
+  }
+}
+
 // ── Submit ──────────────────────────────────────────────────────────────
 
 async function addAndClose(input: Parameters<typeof downloads.add>[0]) {
@@ -373,6 +437,12 @@ async function submit() {
   if (isTorrentInput.value) {
     if (!torrentMeta.value) await probeTorrent();
     else await confirmTorrent();
+    return;
+  }
+
+  if (isShareInput.value) {
+    if (!shareFiles.value) await share.fetchFiles();
+    else await confirmShare();
     return;
   }
 
@@ -413,7 +483,8 @@ const canSubmit = computed(
   () =>
     !submitting.value &&
     !probingTorrent.value &&
-    (probe.kind.value === "http" || probe.kind.value === "torrent") &&
+    !loadingShare.value &&
+    (probe.kind.value === "http" || isMultiFile.value) &&
     plan.isValid.value,
 );
 
@@ -424,6 +495,9 @@ const confirmLabel = computed(() => {
   if (isTorrentInput.value) {
     if (probingTorrent.value) return t("addUrl.torrentProbing");
     return torrentMeta.value ? t("addUrl.torrentAdd") : t("addUrl.torrentFetch");
+  }
+  if (isShareInput.value && !shareFiles.value) {
+    return loadingShare.value ? t("addUrl.shareListing") : t("addUrl.torrentFetch");
   }
   if (isScheduled.value && plan.target.value) {
     return t("addUrl.scheduleFor", { time: toTimeInput(plan.target.value) });
@@ -495,7 +569,7 @@ const TAG =
               aria-hidden="true"
             />
           </template>
-          <template v-if="initialUrl && url === initialUrl" #trailing>
+          <template v-if="initialUrl && !fromBrowser && url === initialUrl" #trailing>
             <span :class="TAG">{{ t("addUrl.pastedTag") }}</span>
           </template>
         </Field>
@@ -539,7 +613,25 @@ const TAG =
         :files="torrentMeta.files"
       />
 
-      <div v-if="showRename && !isTorrentInput" class="flex min-w-0 flex-col gap-1.5">
+      <TorrentFilePicker
+        v-if="shareFiles"
+        v-model:selected="shareSelected"
+        :files="shareFiles"
+      />
+
+      <div
+        v-if="shareFailure"
+        role="alert"
+        class="flex items-center gap-2.5 rounded-[10px] bg-dl-warn-soft px-3 py-[9px] text-xs leading-[1.45] shadow-[inset_0_0_0_1px_hsl(var(--warning))]"
+      >
+        <AlertTriangle class="h-[15px] w-[15px] shrink-0 text-warning" aria-hidden="true" />
+        <span class="flex-1">{{ t(`addUrl.shareFailure.${shareFailure}`) }}</span>
+        <Button v-if="shareFailure === 'login_required'" size="xs" @click="openSharePage">
+          {{ t("addUrl.shareLogIn") }}
+        </Button>
+      </div>
+
+      <div v-if="showRename && !isMultiFile" class="flex min-w-0 flex-col gap-1.5">
         <div class="flex min-h-5 items-center justify-between gap-2">
           <label :for="nameId" :class="LABEL">{{ t("addUrl.filenameLabel") }}</label>
           <button
@@ -628,7 +720,7 @@ const TAG =
 
       <StartPicker :plan="plan" :hint="t('addUrl.startAtHint')" />
 
-      <div v-if="!showRename && !isTorrentInput" class="-ml-2 -mt-1 flex">
+      <div v-if="!showRename && !isMultiFile" class="-ml-2 -mt-1 flex">
         <button
           type="button"
           aria-expanded="false"

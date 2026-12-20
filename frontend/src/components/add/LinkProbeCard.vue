@@ -9,6 +9,7 @@ import {
   AlertCircle,
   AlertTriangle,
   CheckCircle2,
+  FolderOpen,
   Globe,
   Hourglass,
   Plug,
@@ -113,6 +114,18 @@ const sizeLabel = computed(() =>
           {{ torrentName || t("addUrl.torrentDetected") }}
         </span>
         <span class="truncate text-xs text-dl-soft">{{ t("addUrl.torrentHint") }}</span>
+      </span>
+    </template>
+
+    <template v-else-if="state === 'share'">
+      <span
+        class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[9px] bg-muted text-dl-soft"
+      >
+        <FolderOpen class="h-[17px] w-[17px]" aria-hidden="true" />
+      </span>
+      <span class="flex min-w-0 flex-1 flex-col gap-0.5">
+        <span class="truncate font-medium">{{ t("addUrl.shareDetected") }}</span>
+        <span class="truncate text-xs text-dl-soft">{{ t("addUrl.shareHint") }}</span>
       </span>
     </template>
 

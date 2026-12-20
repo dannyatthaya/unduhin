@@ -15,6 +15,7 @@
 //! carries no `cfg` at all.
 
 pub mod rescue;
+pub mod share;
 mod transport;
 
 use std::path::PathBuf;
@@ -259,6 +260,7 @@ async fn take_pending_credential_refresh(id: i64, token: &str) -> bool {
 /// already tried.
 pub async fn forget_credential_refresh(id: i64) {
     pending_credential_refresh().lock().await.remove(&id);
+    share::forget(id).await;
 }
 
 /// Fan one unsolicited frame out to every connected pipe client.
@@ -292,21 +294,27 @@ async fn broadcast(frame: unduhin_core::wire::Outbound, label: &str) {
 }
 
 /// Write one unsolicited frame to a single client. Best-effort, like
-/// [`broadcast`].
-async fn send_to(client: &Arc<ClientWriter>, frame: unduhin_core::wire::Outbound, label: &str) {
+/// [`broadcast`]; `false` when the frame could not be written.
+async fn send_to(
+    client: &Arc<ClientWriter>,
+    frame: unduhin_core::wire::Outbound,
+    label: &str,
+) -> bool {
     use unduhin_core::wire::framing::write_frame;
 
     let bytes = match serde_json::to_vec(&frame) {
         Ok(buf) => buf,
         Err(e) => {
             tracing::warn!(error = %e, label, "serialize outbound frame failed");
-            return;
+            return false;
         }
     };
     let mut writer = client.lock().await;
     if let Err(e) = write_frame(&mut *writer, &bytes).await {
         tracing::debug!(error = %e, label, "write failed (client likely gone)");
+        return false;
     }
+    true
 }
 
 /// The most recently connected client, if any is connected.
@@ -761,6 +769,31 @@ async fn dispatch(core: &Core, msg: unduhin_core::wire::Inbound) -> unduhin_core
                 Err(e) => Outbound::Error { message: e },
             }
         }
+        Inbound::ShareListed {
+            token,
+            entries,
+            cookie_header,
+            user_agent,
+            error,
+        } => {
+            let reply = match error {
+                Some(error) => Err(error.into()),
+                None => Ok(share::Listing::new(entries, cookie_header, user_agent)),
+            };
+            share::on_listed(&token, reply).await;
+            Outbound::Ack { id: 0 }
+        }
+        Inbound::OpenShare { url } => match unduhin_core::share::parse_share_url(&url) {
+            Some(page) => {
+                if let Some(app) = app_handle() {
+                    crate::tray::open_add_url(app, Some(page.as_str()));
+                }
+                Outbound::Ack { id: 0 }
+            }
+            None => Outbound::Error {
+                message: "not a TeraBox share link".into(),
+            },
+        },
         Inbound::DownloadTorrent { job } => match handle_download_torrent(core, job).await {
             Ok(id) => Outbound::Ack { id },
             Err(e) => Outbound::Error {

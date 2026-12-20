@@ -13,6 +13,8 @@ export type {
   RequestHeader,
   RuleMetric,
   SettingsPatch,
+  ShareEntry,
+  ShareError,
   StatusEntry,
   Inbound,
   Outbound,
@@ -168,9 +170,19 @@ export interface PopupDownloadMediaRequest {
   readonly masterUrl?: string;
 }
 
-export interface PopupDownloadMediaResponse {
+/** Outcome of a popup button; `error` is shown to the user as it is. */
+export interface PopupActionResponse {
   readonly ok: boolean;
   readonly error?: string;
+}
+
+export type PopupDownloadMediaResponse = PopupActionResponse;
+
+/** Popup → service worker request to open the TeraBox share at `url` in the
+ *  app, where the user picks its files. */
+export interface PopupOpenShareRequest {
+  readonly kind: "popup-open-share";
+  readonly url: string;
 }
 
 /**

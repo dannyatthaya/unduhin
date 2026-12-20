@@ -16,7 +16,7 @@ import {
 } from "@/composables/useConfirmOnQuit";
 import { useNotifications } from "@/composables/useNotifications";
 import { useClipboardCapture } from "@/composables/useClipboardCapture";
-import { onCheckUpdates } from "@/types/tauri-bindings";
+import { onCheckUpdates, onOpenAddUrl } from "@/types/tauri-bindings";
 
 const router = useRouter();
 
@@ -57,6 +57,7 @@ function onGlobalContextMenu(e: MouseEvent) {
 // the only thing App.vue does on mount is install the confirm-on-quit
 // bridge that connects the Rust prompt to <ConfirmOnQuitDialog/>.
 let unlistenCheckUpdates: UnlistenFn | null = null;
+let unlistenOpenAddUrl: UnlistenFn | null = null;
 
 onMounted(async () => {
   window.addEventListener("contextmenu", onGlobalContextMenu);
@@ -66,12 +67,17 @@ onMounted(async () => {
   unlistenCheckUpdates = await onCheckUpdates(() => {
     router.push({ name: "settings-about", query: { check: "1" } });
   });
+  // New download lives on the downloads view, which takes the request itself.
+  unlistenOpenAddUrl = await onOpenAddUrl(() => {
+    void router.push({ name: "downloads" });
+  });
 });
 
 onBeforeUnmount(() => {
   uninstallConfirmOnQuitBridge();
   window.removeEventListener("contextmenu", onGlobalContextMenu);
   if (unlistenCheckUpdates) unlistenCheckUpdates();
+  if (unlistenOpenAddUrl) unlistenOpenAddUrl();
 });
 </script>
 

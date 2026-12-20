@@ -1,6 +1,7 @@
 // What the text in New download's Link field is. Pure, so the dialog's
 // "that isn't a link" state is unit-testable.
 
+import { isShareLink } from "@/lib/shareLink";
 import { isMagnetUri, isTorrentFile } from "@/lib/torrentInput";
 
 export type LinkKind =
@@ -10,6 +11,8 @@ export type LinkKind =
   | "http"
   /** A magnet URI or a path to a `.torrent` file. */
   | "torrent"
+  /** A TeraBox share page, whose files are listed first. */
+  | "share"
   /** Text that is none of the above. */
   | "invalid";
 
@@ -19,6 +22,7 @@ export function classifyLink(raw: string): LinkKind {
   if (isMagnetUri(text) || isTorrentFile(text)) return "torrent";
   // A link has no spaces; prose and half-typed hosts do.
   if (/\s/.test(text)) return "invalid";
+  if (isShareLink(text)) return "share";
   try {
     const url = new URL(text);
     const isWeb = url.protocol === "http:" || url.protocol === "https:";

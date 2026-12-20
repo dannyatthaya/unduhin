@@ -258,6 +258,46 @@ pub struct StatusEntry {
     pub downloaded_bytes: u64,
 }
 
+/// One downloadable file in a TeraBox share, as listed by the extension.
+/// Every field is untrusted; see [`crate::share`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-rs-export", derive(TS))]
+#[cfg_attr(feature = "ts-rs-export", ts(export, export_to = "wire.d.ts"))]
+#[serde(rename_all = "camelCase")]
+pub struct ShareEntry {
+    /// The share's own id for the file. Stable across listings, unlike `url`.
+    pub id: String,
+    /// Path inside the share, `/`-separated, file name last.
+    pub path: String,
+    #[cfg_attr(feature = "ts-rs-export", ts(type = "number | null"))]
+    pub size: Option<u64>,
+    /// Direct link. Signed, and expires after a few hours.
+    pub url: String,
+    /// Share page showing the file's folder. Sent as the `Referer`, and what
+    /// the app lists again when `url` expires.
+    pub page_url: String,
+}
+
+/// Why the extension could not list a share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-rs-export", derive(TS))]
+#[cfg_attr(feature = "ts-rs-export", ts(export, export_to = "wire.d.ts"))]
+#[serde(rename_all = "camelCase")]
+pub enum ShareError {
+    /// TeraBox only gives file links to a logged-in session.
+    LoginRequired,
+    /// The user turned cookie forwarding off, and the files need cookies.
+    CookiesOff,
+    /// The share asks for an extraction code.
+    PasswordRequired,
+    /// The share was removed or never existed.
+    NotFound,
+    /// The share has more files than one listing may return.
+    TooManyFiles,
+    /// No usable answer from TeraBox.
+    Failed,
+}
+
 /// Extension handoff mode. Selected by the user in Settings → Browser
 /// (Tier-3 mockup) and consulted on every browser download decision.
 /// 9d adds the type; 9e wires the extension consumer surfaces.
@@ -601,6 +641,22 @@ pub enum Inbound {
         user_agent: Option<String>,
         request_headers: Vec<RequestHeader>,
     },
+    /// Reply to [`Outbound::ListShare`]. Either `error` is set or `entries`
+    /// holds the files. `token` echoes the request.
+    #[serde(rename_all = "camelCase")]
+    ShareListed {
+        token: String,
+        entries: Vec<ShareEntry>,
+        /// Session cookies for the files' host.
+        cookie_header: Option<String>,
+        user_agent: Option<String>,
+        error: Option<ShareError>,
+    },
+    /// The user sent a share link or page from the browser menu. The app
+    /// opens New download with it; nothing is added yet.
+    OpenShare {
+        url: String,
+    },
 }
 
 /// Native host → browser. `Ack` carries the `core::download::DownloadId`
@@ -727,6 +783,16 @@ pub enum Outbound {
         download_id: i64,
         url: String,
     },
+    /// Ask the extension to list a TeraBox share in the browser's session.
+    /// Answered by [`Inbound::ShareListed`] carrying the same `token`.
+    #[serde(rename_all = "camelCase")]
+    ListShare {
+        token: String,
+        /// The share page. A `path` parameter names the folder to start in.
+        url: String,
+        /// Only this file is wanted, from that one folder (a link refresh).
+        file_id: Option<String>,
+    },
 }
 
 impl Outbound {
@@ -748,6 +814,7 @@ impl Outbound {
                 | Outbound::ArmRefresh { .. }
                 | Outbound::RefreshCredentials { .. }
                 | Outbound::DownloadInBrowser { .. }
+                | Outbound::ListShare { .. }
         )
     }
 }
@@ -1151,6 +1218,11 @@ mod tests {
                 download_id: 1,
                 url: "https://example.com/".into(),
             },
+            Outbound::ListShare {
+                token: "t".into(),
+                url: "https://example.com/".into(),
+                file_id: None,
+            },
         ];
         for msg in &all {
             match msg {
@@ -1165,7 +1237,8 @@ mod tests {
                 | Outbound::MediaFormats { .. }
                 | Outbound::ArmRefresh { .. }
                 | Outbound::RefreshCredentials { .. }
-                | Outbound::DownloadInBrowser { .. } => {}
+                | Outbound::DownloadInBrowser { .. }
+                | Outbound::ListShare { .. } => {}
             }
         }
         all

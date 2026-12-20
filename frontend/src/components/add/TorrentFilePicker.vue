@@ -36,7 +36,9 @@ const LINK_BUTTON =
 </script>
 
 <template>
-  <div class="overflow-hidden rounded-xl border border-dl-line">
+  <!-- `shrink-0`: the dialog body is a flex column, and would otherwise squeeze
+       this box and cut the list off instead of scrolling. -->
+  <div class="shrink-0 overflow-hidden rounded-xl border border-dl-line">
     <div
       class="flex h-9 items-center justify-between gap-3 border-b border-dl-line bg-dl-group px-3"
     >

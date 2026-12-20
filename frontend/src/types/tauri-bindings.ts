@@ -191,6 +191,37 @@ export interface DownloadRecord {
 /** Mirrors `core::download::DownloadSource`. */
 export type DownloadSource = "manual" | "extension_pipe" | "cli";
 
+/** One file of a TeraBox share. Mirrors `commands::ShareFile`. */
+export interface ShareFile {
+  index: number;
+  /** Path inside the share, file name last. */
+  path: string;
+  length: number;
+}
+
+/** Why a share could not be listed. Mirrors `pipe::share::ShareFailure`. */
+export type ShareFailureReason =
+  | "no_browser"
+  | "no_answer"
+  | "login_required"
+  | "cookies_off"
+  | "password_required"
+  | "not_found"
+  | "too_many_files"
+  | "failed";
+
+/** Mirrors `commands::ShareListResult`. */
+export type ShareListResult =
+  | { outcome: "listed"; listing_id: string; files: ShareFile[] }
+  | { outcome: "failed"; reason: ShareFailureReason };
+
+/** Mirrors `pipe::share::Added`. */
+export interface AddedShareFiles {
+  ids: DownloadId[];
+  /** Files that could not be added, by path. */
+  failed: string[];
+}
+
 /** Result of `probeLink`. Mirrors `core::file_ops::LinkProbe`. */
 export interface LinkProbe {
   filename: string | null;
@@ -718,6 +749,20 @@ export const api = {
    * The backing Tauri command is wired in P4; this typed wrapper is the
    * frozen surface that the AddUrlDialog torrent path will call.
    */
+  /** Take the waiting request to open New download; null when there is none. */
+  takeAddRequest: () => invoke<{ url: string | null } | null>("take_add_request"),
+  /** List a TeraBox share's files through the browser extension. */
+  listShare: (url: string) => invoke<ShareListResult>("list_share", { url }),
+  /** Add the picked files of a listing from `listShare`. */
+  addShareDownloads: (
+    listingId: string,
+    indices: number[],
+    options: {
+      outputDir: string | null;
+      categoryId: CategoryId | null;
+      segments: number | null;
+    },
+  ) => invoke<AddedShareFiles>("add_share_downloads", { listingId, indices, ...options }),
   fetchTorrentMetadata: (input: TorrentMetadataInput) =>
     invoke<TorrentMetadataResult>("fetch_torrent_metadata", { input }),
   toolStatus: (tool: Tool) => invoke<ToolStatus>("tool_status", { tool }),
@@ -805,6 +850,8 @@ export function onConfirmQuit(
   );
 }
 
+/** Emitted by the tray's "Add URL…" item, and when the browser extension
+ *  sends a TeraBox share. `api.takeAddRequest` says which. */
 export const OPEN_ADD_URL_EVENT = "unduhin:open-add-url";
 
 export function onOpenAddUrl(handler: () => void): Promise<UnlistenFn> {

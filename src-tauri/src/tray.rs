@@ -25,9 +25,8 @@ use unduhin_core::{Core, CoreEvent, DownloadFilter, DownloadId, Status};
 
 use crate::{i18n, taskbar};
 
-/// The single Tauri event the tray emits when the user clicks *Add URL…*
-/// in the tray menu. The downloads view subscribes once and opens the
-/// existing `AddUrlDialog` in response.
+/// Signals that an [`AddRequest`] is waiting. The frontend goes to the
+/// downloads view, which takes it and opens `AddUrlDialog`.
 const OPEN_ADD_URL_EVENT: &str = "unduhin:open-add-url";
 /// Emitted when the tray's "Check for updates…" item is clicked; the
 /// frontend routes to Settings → About and runs the update check.
@@ -631,10 +630,7 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
             });
         }
         "add_url" => {
-            show_main_window(app);
-            if let Err(e) = app.emit(OPEN_ADD_URL_EVENT, ()) {
-                tracing::warn!(error = %e, "failed to emit open-add-url");
-            }
+            open_add_url(app, None);
         }
         "check_updates" => {
             show_main_window(app);
@@ -668,6 +664,38 @@ fn handle_tray_event(app: &AppHandle, event: TrayIconEvent) {
     } = event
     {
         toggle_main_window(app);
+    }
+}
+
+/// A request to open New download, from the tray or the browser.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct AddRequest {
+    /// Link to pre-fill, when the browser sent one.
+    pub url: Option<String>,
+}
+
+/// The latest request nobody has shown yet. Held here rather than sent in
+/// the event: the webview may still be loading (the browser can start the
+/// app), or be on a page without the dialog.
+static ADD_REQUEST: Mutex<Option<AddRequest>> = Mutex::new(None);
+
+fn add_request() -> std::sync::MutexGuard<'static, Option<AddRequest>> {
+    ADD_REQUEST.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Hand over the waiting request, once.
+pub fn take_add_request() -> Option<AddRequest> {
+    add_request().take()
+}
+
+/// Bring the window up with New download open, pre-filled with `url`.
+pub(crate) fn open_add_url(app: &AppHandle, url: Option<&str>) {
+    *add_request() = Some(AddRequest {
+        url: url.map(str::to_string),
+    });
+    show_main_window(app);
+    if let Err(e) = app.emit(OPEN_ADD_URL_EVENT, ()) {
+        tracing::warn!(error = %e, "failed to emit open-add-url");
     }
 }
 

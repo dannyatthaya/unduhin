@@ -22,6 +22,7 @@ export type LinkProbeState =
   | "empty"
   | "invalid"
   | "torrent"
+  | "share"
   | "checking"
   | "ready"
   | "unreachable";
@@ -46,6 +47,7 @@ export function useLinkProbe(url: Ref<string>, enabled: Ref<boolean>) {
     if (kind.value === "empty") return "empty";
     if (kind.value === "invalid") return "invalid";
     if (kind.value === "torrent") return "torrent";
+    if (kind.value === "share") return "share";
     if (failed.value) return "unreachable";
     if (result.value) return "ready";
     // Not checked on its own: the card shows what the link itself says.

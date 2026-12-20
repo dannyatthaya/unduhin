@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 use ts_rs::TS;
 use unduhin_core::wire::{
     DownloadJob, ExtensionSettings, HandoffDecision, HandoffMode, HostRule, Inbound, MediaFormat,
-    MediaKind, MediaStream, Outbound, RequestHeader, RuleMetric, SettingsPatch, StatusEntry,
-    TorrentJob, ALLOWED_DEV_EXTENSION_ID, HOST_NAME,
+    MediaKind, MediaStream, Outbound, RequestHeader, RuleMetric, SettingsPatch, ShareEntry,
+    ShareError, StatusEntry, TorrentJob, ALLOWED_DEV_EXTENSION_ID, HOST_NAME,
 };
 
 /// Build the concatenated `.d.ts` body. Order matters — referenced types
@@ -41,6 +41,8 @@ fn render() -> String {
         DownloadJob::decl(),
         TorrentJob::decl(),
         StatusEntry::decl(),
+        ShareEntry::decl(),
+        ShareError::decl(),
         HandoffMode::decl(),
         HandoffDecision::decl(),
         HostRule::decl(),

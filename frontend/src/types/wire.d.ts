@@ -85,6 +85,27 @@ suggestedFilename: string | null, };
 
 export type StatusEntry = { id: number, url: string, filename: string, status: string, totalBytes: number | null, downloadedBytes: number, };
 
+export type ShareEntry = { 
+/**
+ * The share's own id for the file. Stable across listings, unlike `url`.
+ */
+id: string, 
+/**
+ * Path inside the share, `/`-separated, file name last.
+ */
+path: string, size: number | null, 
+/**
+ * Direct link. Signed, and expires after a few hours.
+ */
+url: string, 
+/**
+ * Share page showing the file's folder. Sent as the `Referer`, and what
+ * the app lists again when `url` expires.
+ */
+pageUrl: string, };
+
+export type ShareError = "loginRequired" | "cookiesOff" | "passwordRequired" | "notFound" | "tooManyFiles" | "failed";
+
 export type HandoffMode = "catch-all" | "ask-first" | "rules-only" | "passthrough";
 
 export type HandoffDecision = "capture" | "passthrough";
@@ -125,7 +146,11 @@ export type Inbound = { "type": "ping" } | { "type": "download", job: DownloadJo
  * matching `HandoffDecision`. UUID-ish in practice; opaque to
  * the native side.
  */
-id: string, job: DownloadJob, } | { "type": "ruleMetrics", metrics: Array<RuleMetric>, } | { "type": "refreshDownload", downloadId: number, job: DownloadJob, } | { "type": "credentialsRefreshed", token: string, downloadId: number, cookieHeader: string | null, userAgent: string | null, requestHeaders: Array<RequestHeader>, };
+id: string, job: DownloadJob, } | { "type": "ruleMetrics", metrics: Array<RuleMetric>, } | { "type": "refreshDownload", downloadId: number, job: DownloadJob, } | { "type": "credentialsRefreshed", token: string, downloadId: number, cookieHeader: string | null, userAgent: string | null, requestHeaders: Array<RequestHeader>, } | { "type": "shareListed", token: string, entries: Array<ShareEntry>, 
+/**
+ * Session cookies for the files' host.
+ */
+cookieHeader: string | null, userAgent: string | null, error: ShareError | null, } | { "type": "openShare", url: string, };
 
 export type Outbound = { "type": "pong" } | { "type": "ack", id: number, } | { "type": "status", downloads: Array<StatusEntry>, } | { "type": "error", message: string, } | { "type": "settings", full: ExtensionSettings, } | { "type": "settingsChanged", full: ExtensionSettings, } | { "type": "handoffDecision", id: string, decision: HandoffDecision, } | { "type": "extensionUpdated", version: string, } | { "type": "mediaFormats", formats: Array<MediaFormat>, } | { "type": "armRefresh", downloadId: number, 
 /**
@@ -150,7 +175,15 @@ referrerOrigin: string | null,
 /**
  * Unix epoch milliseconds after which the extension drops the entry.
  */
-expiresAtMs: number, } | { "type": "refreshCredentials", token: string, downloadId: number, url: string, } | { "type": "downloadInBrowser", downloadId: number, url: string, };
+expiresAtMs: number, } | { "type": "refreshCredentials", token: string, downloadId: number, url: string, } | { "type": "downloadInBrowser", downloadId: number, url: string, } | { "type": "listShare", token: string, 
+/**
+ * The share page. A `path` parameter names the folder to start in.
+ */
+url: string, 
+/**
+ * Only this file is wanted, from that one folder (a link refresh).
+ */
+fileId: string | null, };
 
 export const HOST_NAME = "com.unduhin.host" as const;
 export const ALLOWED_DEV_EXTENSION_ID = "blbgjagjodpiiclpecohlfhebgddkejn" as const;

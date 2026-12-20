@@ -1,0 +1,16 @@
+{
+  "type": "shareListed",
+  "token": "share-1",
+  "entries": [
+    {
+      "id": "49387",
+      "path": "album/a.rar",
+      "size": 54777737,
+      "url": "https://dm-d.terabox.app/file/ab?fid=439-250528-49387",
+      "pageUrl": "https://dm.terabox.app/sharing/link?surl=abc&path=%2Falbum"
+    }
+  ],
+  "cookieHeader": "ndus=x",
+  "userAgent": "Mozilla/5.0",
+  "error": null
+}

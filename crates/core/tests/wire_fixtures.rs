@@ -101,6 +101,13 @@ fn refresh_fixtures_use_camel_case_keys() {
 }
 
 #[test]
+fn share_fixtures() {
+    round_trip_inbound("inbound_share_listed.json");
+    round_trip_inbound("inbound_open_share.json");
+    round_trip_outbound("outbound_list_share.json");
+}
+
+#[test]
 fn inbound_download_media_fixture() {
     round_trip_inbound("inbound_download_media.json");
 }
