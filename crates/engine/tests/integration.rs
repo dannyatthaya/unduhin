@@ -90,6 +90,12 @@ enum ServerMode {
     /// bytes from offset 0 onward, whatever start was asked for — a broken
     /// edge node. `Content-Range` tells the truth, so the engine can notice.
     RangeFromZero,
+    /// Range-capable, but every ranged response ends after `bytes` — a host
+    /// that keeps dropping slow connections while still serving data. The
+    /// whole file is only available to the first plain GET.
+    Drip { bytes: usize },
+    /// Range-capable, but `503` from the middle of the file on.
+    SecondHalfUnavailable,
 }
 
 #[derive(Clone)]
@@ -223,6 +229,31 @@ async fn handle(
                 .body(Full::new(Bytes::from(slice)))
                 .unwrap();
             Ok(r)
+        }
+        (None, ServerMode::Drip { .. }) if req_no > 0 => Ok(resp
+            .status(StatusCode::NOT_FOUND)
+            .body(Full::new(Bytes::new()))
+            .unwrap()),
+        (Some(r), ServerMode::Drip { .. } | ServerMode::SecondHalfUnavailable) => {
+            let (start, end) = parse_range(r, total).expect("valid range");
+            let served = match state.mode {
+                ServerMode::Drip { bytes } => bytes as u64,
+                _ => (total / 2).saturating_sub(start),
+            };
+            if served == 0 {
+                return Ok(resp
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap());
+            }
+            let last = end.min(start + served - 1);
+            let slice = state.payload[start as usize..=last as usize].to_vec();
+            Ok(resp
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(CONTENT_LENGTH, slice.len() as u64)
+                .header(CONTENT_RANGE, format!("bytes {start}-{end}/{total}"))
+                .body(Full::new(Bytes::from(slice)))
+                .unwrap())
         }
         (Some(r), ServerMode::IgnoreRangeReturn200) => {
             // Server silently returns the whole body. The engine should
@@ -740,6 +771,116 @@ async fn falls_back_to_single_stream_on_200() -> Result<()> {
     assert_eq!(sha256_hex(&bytes), sha256_hex(server.payload()));
     server.stop().await;
     Ok(())
+}
+
+#[tokio::test]
+async fn dropped_connections_do_not_use_up_retries_while_data_arrives() -> Result<()> {
+    // Far more drops than the retry budget allows in a row.
+    let server = TestServer::start(ServerMode::Drip { bytes: 32 * 1024 }).await?;
+    let tmp = tempfile::tempdir()?;
+    let out = tmp.path().join("drip.bin");
+    let mut opts = opts_for(server.url("/f.bin"), out.clone(), 2);
+    opts.backoff = quick_backoff();
+
+    download(opts, CancellationToken::new(), None).await?;
+    assert_eq!(
+        sha256_hex(&std::fs::read(&out)?),
+        sha256_hex(server.payload())
+    );
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn giving_up_keeps_what_was_downloaded() -> Result<()> {
+    let server = TestServer::start(ServerMode::SecondHalfUnavailable).await?;
+    let tmp = tempfile::tempdir()?;
+    let out = tmp.path().join("half.bin");
+    let mut opts = opts_for(server.url("/f.bin"), out.clone(), 2);
+    opts.backoff = quick_backoff();
+
+    // A plain GET would succeed here, but only by starting over.
+    let result = download(opts, CancellationToken::new(), None).await;
+    assert!(
+        matches!(result, Err(engine::EngineError::RetryExhausted { .. })),
+        "{result:?}"
+    );
+    let meta = engine::Meta::load(&engine::Meta::sidecar_path(&out)).await?;
+    assert_eq!(meta.downloaded_total(), server.payload().len() as u64 / 2);
+    server.stop().await;
+    Ok(())
+}
+
+/// Resume a single-connection download that stopped after `done` bytes, which
+/// are zeros on disk so the test can tell whether they were fetched again.
+async fn resume_single_stream(server: &TestServer, done: usize) -> Result<Vec<u8>> {
+    let tmp = tempfile::tempdir()?;
+    let out = tmp.path().join("single.bin");
+    let total = server.payload().len() as u64;
+    let whole = engine::Segment {
+        index: 0,
+        start: 0,
+        end: total,
+    };
+    let mut meta = engine::Meta::new(
+        server.url("/f.bin").to_string(),
+        out.clone(),
+        Some(total),
+        Some(ETAG_VALUE.into()),
+        Some(LAST_MODIFIED_VALUE.into()),
+        false,
+        vec![whole],
+    );
+    meta.segments[0].bytes_downloaded = done as u64;
+    let meta_path = engine::Meta::sidecar_path(&out);
+    meta.save(&meta_path).await?;
+    std::fs::write(&out, vec![0u8; total as usize])?;
+
+    let secs = Duration::from_secs(5);
+    resume_at(
+        meta_path,
+        quick_backoff(),
+        secs,
+        secs,
+        None,
+        Vec::new(),
+        CancellationToken::new(),
+        None,
+        None,
+    )
+    .await?;
+    Ok(std::fs::read(&out)?)
+}
+
+#[tokio::test]
+async fn single_stream_resume_continues_when_the_host_allows_ranges() -> Result<()> {
+    let server = TestServer::start(ServerMode::RangeOk).await?;
+    let done = 300_000;
+    let bytes = resume_single_stream(&server, done).await?;
+    assert!(
+        bytes[..done].iter().all(|b| *b == 0),
+        "fetched the start again"
+    );
+    assert!(bytes[done..] == server.payload()[done..]);
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_stream_resume_starts_over_when_the_host_ignores_ranges() -> Result<()> {
+    let server = TestServer::start(ServerMode::IgnoreRangeReturn200).await?;
+    let bytes = resume_single_stream(&server, 300_000).await?;
+    assert_eq!(sha256_hex(&bytes), sha256_hex(server.payload()));
+    server.stop().await;
+    Ok(())
+}
+
+fn quick_backoff() -> Backoff {
+    Backoff {
+        base: Duration::from_millis(1),
+        cap: Duration::from_millis(4),
+        max_attempts: 3,
+    }
 }
 
 #[tokio::test]

@@ -15,7 +15,7 @@ use url::Url;
 
 use crate::error::{EngineError, Result};
 use crate::http::{build_client, probe, Client, RemoteInfo};
-use crate::meta::Meta;
+use crate::meta::{Meta, SegmentState};
 use crate::progress::{ProgressEvent, DEFAULT_CHANNEL_CAPACITY};
 use crate::retry::Backoff;
 use crate::segment::{split, Segment};
@@ -223,7 +223,9 @@ pub async fn download_with_control(
         )
         .await
         {
-            Err(ref e) if looks_like_concurrency_limit(e) => {
+            Err(ref e)
+                if looks_like_concurrency_limit(e) && !has_progress_to_keep(&meta_path).await =>
+            {
                 // Even the first ranged connection was refused (some hosts
                 // 403 every Range yet serve one plain GET, like a browser).
                 // Fall back to single-stream; `preallocate` truncates any
@@ -315,6 +317,17 @@ fn looks_like_concurrency_limit(err: &EngineError) -> bool {
     }
 }
 
+/// Most progress the single-stream fallback may throw away.
+const MAX_FALLBACK_LOSS: u64 = 256 * 1024;
+
+/// Whether a failed segmented transfer got far enough that starting over
+/// would cost the user more than stopping, which can be resumed.
+async fn has_progress_to_keep(meta_path: &Path) -> bool {
+    Meta::load(meta_path)
+        .await
+        .is_ok_and(|meta| meta.downloaded_total() > MAX_FALLBACK_LOSS)
+}
+
 /// Issue a single plain `GET` (no HEAD, no `Range`) and parse the metadata
 /// we care about from the response, returning the live response so the
 /// caller can stream its body (single-stream) or drop it and start ranged
@@ -400,6 +413,7 @@ pub async fn resume_at_with_control(
     ) {
         return Err(EngineError::RemoteChanged);
     }
+    let meta = resumable_plan(&client, &url, meta).await?;
 
     let opts = DownloadOptions {
         url,
@@ -415,7 +429,8 @@ pub async fn resume_at_with_control(
         tuning,
     };
 
-    if !opts.output.exists() {
+    // Nothing to keep: a missing file, or a plan that starts over.
+    if !opts.output.exists() || meta.downloaded_total() == 0 {
         preallocate(&opts.output, meta.total_bytes).await?;
     }
 
@@ -436,6 +451,30 @@ pub async fn resume_at_with_control(
         None,
     )
     .await
+}
+
+/// A single-connection download records that it did not use ranges, not that
+/// the host lacks them. Continue from its high-water mark when the host honors
+/// ranges after all; otherwise its body can only be fetched from the start.
+async fn resumable_plan(client: &Client, url: &Url, meta: Meta) -> Result<Meta> {
+    if meta.accept_ranges || meta.downloaded_total() == 0 {
+        return Ok(meta);
+    }
+    if meta.total_bytes.is_some() && verify_range_support(client, url).await? {
+        return Ok(Meta {
+            accept_ranges: true,
+            ..meta
+        });
+    }
+    let segments = meta
+        .segments
+        .into_iter()
+        .map(|s| SegmentState {
+            bytes_downloaded: 0,
+            ..s
+        })
+        .collect();
+    Ok(Meta { segments, ..meta })
 }
 
 /// Send a 1-byte ranged GET to confirm the server actually honors ranges

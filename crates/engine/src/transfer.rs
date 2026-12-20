@@ -975,11 +975,17 @@ async fn process_segment(
     cancel: &CancellationToken,
 ) -> Result<()> {
     let backoff = shared.backoff;
+    // Failures in a row, which set the delay.
     let mut attempt: u32 = 0;
+    // Failures in a row during which the whole transfer received nothing.
+    // Only these count against the budget: a throttling host may starve one
+    // connection for minutes while it serves the others.
+    let mut stuck: u32 = 0;
     loop {
         if cancel.is_cancelled() {
             return Err(EngineError::Cancelled);
         }
+        let before = shared.meta.lock().await.downloaded_total();
         match try_segment(client, url, segment, shared, cancel).await {
             Ok(()) => return Ok(()),
             Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
@@ -999,7 +1005,9 @@ async fn process_segment(
                     return Err(err);
                 }
                 attempt += 1;
-                if backoff.is_exhausted(attempt) {
+                let moved = shared.meta.lock().await.downloaded_total() > before;
+                stuck = if moved { 0 } else { stuck + 1 };
+                if backoff.is_exhausted(stuck) {
                     return Err(EngineError::RetryExhausted {
                         last: err.to_string(),
                     });
